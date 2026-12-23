@@ -85,21 +85,30 @@ export async function launchKiroChrome(profile: string, proxy?: string, signal?:
   let browser: Browser | undefined
   try {
     const deadline = Date.now() + 10_000
-    let ready = false
+    const host = `127.0.0.1:${port}`
+    let endpoint: string | undefined
     while (Date.now() < deadline && !signal?.aborted && !spawnFailed && !exited(child)) {
       try {
-        const response = await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(800) })
-        if (response.ok) { ready = true; break }
+        const response = await fetch(`http://${host}/json/version`, { signal: AbortSignal.timeout(800), redirect: 'error' })
+        const { webSocketDebuggerUrl } = await response.json() as { webSocketDebuggerUrl?: string }
+        if (response.ok && webSocketDebuggerUrl?.startsWith(`ws://${host}/devtools/browser/`)) {
+          endpoint = webSocketDebuggerUrl
+          break
+        }
       } catch { /* bounded readiness probe */ }
       await new Promise(resolve => setTimeout(resolve, 200))
     }
-    if (!ready) throw new WebLoginError('Chrome 启动超时或该账号 Profile 已被其他窗口占用')
-    browser = await chromium.connectOverCDP(`http://127.0.0.1:${port}`, { timeout: 5000 })
+    if (signal?.aborted) throw new WebLoginError('应用正在退出')
+    if (spawnFailed) throw new WebLoginError('无法运行 Google Chrome，请检查安装路径和执行权限')
+    if (exited(child)) throw new WebLoginError('Chrome 启动后立即退出，请检查该账号的 Profile 是否被其他窗口占用')
+    if (!endpoint) throw new WebLoginError('等待 Chrome 本地调试端口超时')
+    // An HTTP URL would make Playwright repeat the local probe through HTTP_PROXY.
+    browser = await chromium.connectOverCDP(endpoint, { timeout: 5000 })
     const context = browser.contexts()[0]
     if (!context || !child.pid) throw new WebLoginError('Chrome 未创建可用的账号 Profile')
     const page = context.pages().find(p => p.url() === 'about:blank') || await context.newPage()
-    let closing: Promise<void> | undefined
-    const close = (): Promise<void> => closing ||= (async () => {
+    const close = async (): Promise<void> => {
+      if (exited(child)) return
       try {
         await Promise.race([
           browser!.newBrowserCDPSession().then(session => session.send('Browser.close')),
@@ -107,11 +116,12 @@ export async function launchKiroChrome(profile: string, proxy?: string, signal?:
         ])
       } catch { /* force owned process below */ }
       if (!await waitForExit(child, 1000)) await stopOwnedChild(child)
-    })()
+    }
     return { browser, context, page, pid: child.pid, close }
-  } catch {
+  } catch (error) {
     try { await browser?.close() } catch { /* PID cleanup below */ }
     await stopOwnedChild(child)
-    throw new WebLoginError('无法启动独立 Chrome；请确认浏览器已安装且该账号 Profile 未被占用')
+    if (error instanceof WebLoginError) throw error
+    throw new WebLoginError(browser ? '无法在独立 Chrome 中创建网页' : '无法连接到 Chrome 本地调试端口')
   }
 }

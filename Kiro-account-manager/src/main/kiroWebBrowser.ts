@@ -21,6 +21,7 @@ interface WebSession {
   ready: Promise<OpenKiroWebResult>
   binding?: Binding
   refresh?: Promise<PortalResult>
+  restoring?: Promise<OpenKiroWebResult>
   closing?: Promise<void>
   internalNonce: string
 }
@@ -98,13 +99,20 @@ export class KiroWebBrowser {
     if (existing) {
       const result = await existing.ready
       if (!result.success) return result
-      if (existing.closing || !existing.run) return { success: false, error: '该账号浏览器正在关闭，请稍后重试' }
-      if (existing.provider !== provider || (existing.binding && !await this.deps.coordinator.sameLineage(accountId, existing.binding.sourceHash))) {
-        await this.close(existing)
-        return this.open(accountId)
+      const run = existing.run
+      if (!run || existing.closing || !run.browser.isConnected() || existing.provider !== provider ||
+        (existing.binding && !await this.deps.coordinator.sameLineage(accountId, existing.binding.sourceHash))) {
+        return this.reopen(existing)
       }
-      try { await existing.run.page.bringToFront(); return { success: true, reused: true } } catch {
-        return { success: false, error: '该账号浏览器已断开，请关闭窗口后重试' }
+      if (existing.restoring) return existing.restoring
+      try {
+        await run.page.bringToFront()
+        return { success: true, reused: true }
+      } catch {
+        // Preserve other tabs if just the Kiro tab was closed.
+        if (existing.closing || !run.context.pages().some(page => page !== run.page)) return this.reopen(existing)
+        return existing.restoring ??= this.restoreTab(existing, account, run)
+          .finally(() => { existing.restoring = undefined })
       }
     }
     // Publish the placeholder before launching, so double clicks share this task.
@@ -117,12 +125,37 @@ export class KiroWebBrowser {
     return session.ready
   }
 
+  private async reopen(session: WebSession): Promise<OpenKiroWebResult> {
+    try {
+      await this.close(session)
+    } catch {
+      return { success: false, error: '旧的 Chrome 窗口尚未完全关闭，请稍后重试' }
+    }
+    // Re-read the account after outstanding refreshes and Profile cleanup finish.
+    return this.open(session.accountId)
+  }
+
+  private async restoreTab(session: WebSession, account: WebAccount, run: ChromeRun): Promise<OpenKiroWebResult> {
+    let page: Page | undefined
+    try {
+      page = await run.context.newPage()
+      run.page = page
+      return await this.openHome(session, account, run)
+    } catch (error) {
+      await page?.close().catch(() => {})
+      return { success: false, error: error instanceof WebLoginError ? error.message : '无法重新打开 Kiro Web 标签页，请重试' }
+    }
+  }
+
   private async start(session: WebSession, account: WebAccount): Promise<OpenKiroWebResult> {
     const profile = join(this.deps.directory, 'profiles', tokenHash(account.id))
     session.run = await (this.deps.launcher || launchKiroChrome)(profile, this.deps.proxy(account.id), this.stop.signal)
     if (this.stop.signal.aborted) throw new WebLoginError('应用正在退出')
-    const { context, browser, page } = session.run
-    browser.on('disconnected', () => { if (!session.closing) void this.close(session).catch(() => {}) })
+    const { context, browser } = session.run
+    const cleanup = (): void => { void this.close(session).catch(() => {}) }
+    browser.once('disconnected', cleanup)
+    // Chrome can stay connected with no windows when launched with --no-startup-window.
+    context.on('pageclose', () => { if (!context.pages().length) cleanup() })
     await context.route(`${RPC}RefreshToken`, async route => {
       try {
         if (route.request().method() !== 'POST' || new URL(route.request().frame().url()).origin !== ORIGIN) {
@@ -151,16 +184,20 @@ export class KiroWebBrowser {
       await this.clearAuth(context)
       await route.fulfill({ status: 200, contentType: 'application/cbor', body: Buffer.from(encode({})) })
     })
-    // Start on an inert same-origin document. Bootstrap and RPC requests then use
-    // Chrome's own networking/proxy/cookie jar, not a separate Node HTTP stack.
-    const cdp = await context.newCDPSession(page)
-    await cdp.send('Emulation.setScriptExecutionDisabled', { value: true })
-    await cdp.send('Storage.clearDataForOrigin', { origin: ORIGIN, storageTypes: 'service_workers' })
     await context.addInitScript(() => {
       if (location.origin === 'https://app.kiro.dev' && navigator.serviceWorker) {
         navigator.serviceWorker.register = () => Promise.reject(new Error('Service workers are disabled in this managed profile'))
       }
     })
+    return this.openHome(session, account, session.run)
+  }
+
+  private async openHome(session: WebSession, account: WebAccount, { context, page }: ChromeRun): Promise<OpenKiroWebResult> {
+    // Start on an inert same-origin document. Bootstrap and RPC requests then use
+    // Chrome's own networking/proxy/cookie jar, not a separate Node HTTP stack.
+    const cdp = await context.newCDPSession(page)
+    await cdp.send('Emulation.setScriptExecutionDisabled', { value: true })
+    await cdp.send('Storage.clearDataForOrigin', { origin: ORIGIN, storageTypes: 'service_workers' })
     await page.goto(`${ORIGIN}/signin`, { waitUntil: 'domcontentloaded', timeout: 15_000 })
     session.binding = await this.binding(account)
     let reused = false
@@ -292,6 +329,9 @@ export class KiroWebBrowser {
         this.sessions.delete(session.accountId)
         this.deps.coordinator.closeWebAccount(session.accountId)
       }
+    }).catch(error => {
+      session.closing = undefined
+      throw error
     })
     return session.closing
   }

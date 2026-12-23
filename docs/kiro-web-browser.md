@@ -4,6 +4,19 @@
 
 当前实现支持 Windows、已安装的 Google Chrome，以及带 Refresh Token 的 GitHub / Google 账号。支持无用户名密码的 HTTP/HTTPS/SOCKS 账号代理；带认证的代理会明确报错。
 
+## 关闭与重新打开
+
+管理器通过本机回环地址直连独立 Chrome，网页请求仍使用账号配置的代理。只关闭 Kiro 标签页后，再次点击地球图标会在原窗口中重新打开并校验账号，保留其他标签页。关闭最后一个标签页后，管理器会关闭该账号的 Chrome 进程。立即重新打开时会等待旧进程释放 Profile。
+
+如果提示 Chrome 启动后立即退出，请检查是否有旧版管理器仍在运行或占用同一账号的 Profile。先从托盘退出旧版管理器，无需删除 Profile。
+
+在 Windows 的 `Kiro-account-manager` 子目录中执行 `npm run test:kiro-web` 可运行模拟测试。若已安装 Chrome，可在 PowerShell 中额外运行以下测试。它会使用临时 Profile 和本地模拟的 Kiro 页面，验证代理不可达时的本机连接、保留其他标签页和关闭后重开。
+
+```powershell
+$env:KIRO_WEB_TEST_CHROME = '1'
+try { npm run test:kiro-web } finally { Remove-Item Env:KIRO_WEB_TEST_CHROME }
+```
+
 ## 此 fork 的更新与本地打包
 
 从 v2.0.1 开始，应用启动时会检查 `zmm99/Kiro-account-manager` 的 GitHub Release，关于页面也可以手动检查。支持应用内安装的包会在用户确认后下载和安装更新。macOS 和 Snap 提供下载页面。v2.0.0 用户需要手动安装一次 v2.0.1。
