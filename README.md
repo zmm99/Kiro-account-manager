@@ -287,6 +287,11 @@ The project is configured with GitHub Actions workflow for auto building all pla
 
 ## 📋 Changelog
 
+### v2.0.4 (2026-12-23) — Fix opening and reopening Kiro Web on Windows
+
+- Fixed a Chrome startup failure when a proxy was enabled. The manager connects directly to Chrome on this computer while Kiro Web continues to use the account's proxy.
+- Closing the last tab now releases the account's Chrome profile. Click the globe icon again to reopen Kiro Web. If other tabs are still open, they stay in place.
+
 ### v2.0.3 (2026-11-24) — Fix account card refresh
 
 - A damaged Kiro Web credential record for another account could prevent a GitHub or Google token refresh. Ordinary refreshes now use the selected account's refresh token directly. An open Kiro Web window still coordinates refreshes that share that token.
